@@ -149,6 +149,10 @@ sequenceDiagram
   `SUCCESSFUL`. Such a success ends as `Succeeded` with `amount_mismatch`, and
   the session stays `Open`, and the checkout page shows the payment as under
   review. There is no sandbox exception to the amount check.
+  **Temporary, branch `feat/sandbox-campay-gateway` only:** in Sandbox, a
+  `SUCCESSFUL` status takes the amount the collect request sent, read from its
+  Integration Request, so a test session can end `Paid`. To be removed before
+  any merge.
 - **Number.** Sent as `237` followed by the 9-digit national number. The prefix
   must belong to the chosen operator. CamPay picks the operator from the number
   and answers `ER101` for an unsupported one.

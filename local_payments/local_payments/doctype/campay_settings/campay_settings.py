@@ -1,6 +1,8 @@
 # Copyright (c) 2026, SkyEngPro and contributors
 # For license information, please see license.txt
 
+import dataclasses
+import json
 import time
 from collections.abc import Callable
 
@@ -59,20 +61,37 @@ class CamPaySettings(OperatorChoice, LocalPaymentGateway, Document):
 			)
 
 	def check_status(self, attempt_id: str, provider_data: dict) -> ProviderResult:
-		reference = frappe.db.get_value(
+		reference, integration_request = frappe.db.get_value(
 			"Local Payment Attempt",
 			{"attempt_id": attempt_id, "parenttype": "Local Payment"},
-			"provider_transaction_id",
-		)
+			("provider_transaction_id", "integration_request"),
+		) or (None, None)
 		if not reference:
 			# The collect's answer never arrived. Pending lets the attempt reach its deadline.
 			return ProviderResult(lc.PENDING, provider_status="No CamPay reference", no_reference=True)
 		try:
-			return self.campay_client().check_status(reference, attempt_id)
+			result = self.campay_client().check_status(reference, attempt_id)
 		except CamPayError as error:
 			if error.refused:
 				self.alert_refused(attempt_id)
 			raise
+		return self.sandbox_amount(result, integration_request)
+
+	# TEMPORARY, branch feat/sandbox-campay-gateway only: to be removed before any merge.
+	# The sandbox reports 0.00 for every transaction (docs/gateways/campay.md), so no sandbox session can
+	# end Paid. In Sandbox only, a success takes the amount our collect request sent, read back from its
+	# Integration Request, so the test flow can reach the consumer. Production is never touched.
+	def sandbox_amount(self, result: ProviderResult, integration_request: str | None) -> ProviderResult:
+		if self.environment != "Sandbox" or result.status != lc.SUCCEEDED or not integration_request:
+			return result
+		sent = frappe.db.get_value("Integration Request", integration_request, "data")
+		try:
+			amount = json.loads(sent or "{}").get("amount")
+		except (TypeError, ValueError):
+			amount = None
+		if amount is None:
+			return result
+		return dataclasses.replace(result, amount=amount)
 
 	def verify_callback(
 		self, body: dict, header: str | None, attempt_id: str, transaction_id: str | None

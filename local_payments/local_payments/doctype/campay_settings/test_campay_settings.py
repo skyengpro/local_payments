@@ -382,6 +382,53 @@ class TestCamPaySettings(IntegrationTestCase):
 		self.assertEqual((session.status, row.status, row.amount_mismatch), ("Open", lc.SUCCEEDED, 1))
 		self.assertEqual(consumer_calls, [])
 
+	# TEMPORARY, branch feat/sandbox-campay-gateway only: goes with CamPaySettings.sandbox_amount.
+	def collect_log(self, session, amount="100"):
+		return (
+			frappe.get_doc(
+				{
+					"doctype": "Integration Request",
+					"integration_request_service": "CamPay",
+					"data": json.dumps({"amount": amount, "currency": "XAF"}),
+					"reference_doctype": "Local Payment",
+					"reference_docname": session.name,
+				}
+			)
+			.insert(ignore_permissions=True)
+			.name
+		)
+
+	def pending_with_collect_log(self, amount="100"):
+		session = self.pending()
+		row = session.attempts[0]
+		row.db_set("integration_request", self.collect_log(session, amount), update_modified=False)
+		return session
+
+	def test_in_sandbox_a_success_takes_the_amount_the_collect_sent_and_pays_the_session(self):
+		self.consumer_hook()
+		session = self.pending_with_collect_log()
+		self.reconcile(recorded("status_successful_sandbox"))
+
+		session = reload(session)
+		row = session.attempts[0]
+		self.assertEqual((session.status, row.status, row.amount_mismatch), ("Paid", lc.SUCCEEDED, 0))
+		self.assertEqual(len(consumer_calls), 1)
+
+	def test_in_sandbox_a_collect_for_another_amount_still_does_not_pay(self):
+		session = self.pending_with_collect_log(amount="50")
+		self.reconcile(recorded("status_successful_sandbox"))
+
+		session = reload(session)
+		self.assertEqual((session.status, session.attempts[0].amount_mismatch), ("Open", 1))
+
+	def test_in_production_the_amount_campay_reports_is_kept(self):
+		self.settings = make_settings(environment="Production", webhook_key=None)
+		session = self.pending_with_collect_log()
+		self.reconcile(recorded("status_successful_sandbox"))
+
+		session = reload(session)
+		self.assertEqual((session.status, session.attempts[0].amount_mismatch), ("Open", 1))
+
 	def test_a_failure_ends_the_attempt_with_its_reason(self):
 		session = self.pending()
 		self.reconcile(recorded("status_failed"))
