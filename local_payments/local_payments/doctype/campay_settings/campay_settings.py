@@ -25,9 +25,11 @@ from local_payments.providers.campay import (
 	InitiationOutcome,
 	webhook_signature_valid,
 )
-from local_payments.providers.common import Exchange, InvalidRequest
+from local_payments.providers.common import Exchange, InvalidRequest, whole_amount
 
 CALLBACK_PATH = "/api/method/local_payments.api.campay_callback"
+# TEMPORARY, branch feat/sandbox-campay-gateway only: the sandbox answers ER201 above this, in XAF.
+SANDBOX_COLLECT_MAX = 100
 # CamPay requires a description. This one names nobody, for a payment with no title.
 FALLBACK_DESCRIPTION = "Payment"
 
@@ -61,11 +63,11 @@ class CamPaySettings(OperatorChoice, LocalPaymentGateway, Document):
 			)
 
 	def check_status(self, attempt_id: str, provider_data: dict) -> ProviderResult:
-		reference, integration_request = frappe.db.get_value(
+		reference, integration_request, session_name = frappe.db.get_value(
 			"Local Payment Attempt",
 			{"attempt_id": attempt_id, "parenttype": "Local Payment"},
-			("provider_transaction_id", "integration_request"),
-		) or (None, None)
+			("provider_transaction_id", "integration_request", "parent"),
+		) or (None, None, None)
 		if not reference:
 			# The collect's answer never arrived. Pending lets the attempt reach its deadline.
 			return ProviderResult(lc.PENDING, provider_status="No CamPay reference", no_reference=True)
@@ -75,23 +77,41 @@ class CamPaySettings(OperatorChoice, LocalPaymentGateway, Document):
 			if error.refused:
 				self.alert_refused(attempt_id)
 			raise
-		return self.sandbox_amount(result, integration_request)
+		return self.sandbox_amount(result, integration_request, session_name)
 
 	# TEMPORARY, branch feat/sandbox-campay-gateway only: to be removed before any merge.
-	# The sandbox reports 0.00 for every transaction (docs/gateways/campay.md), so no sandbox session can
-	# end Paid. In Sandbox only, a success takes the amount our collect request sent, read back from its
-	# Integration Request, so the test flow can reach the consumer. Production is never touched.
-	def sandbox_amount(self, result: ProviderResult, integration_request: str | None) -> ProviderResult:
-		if self.environment != "Sandbox" or result.status != lc.SUCCEEDED or not integration_request:
+	# The sandbox refuses any collect above SANDBOX_COLLECT_MAX (ER201) and reports 0.00 for every
+	# transaction (docs/gateways/campay.md), so no real rent could be tested there. In Sandbox only, the
+	# collect asks for at most SANDBOX_COLLECT_MAX, and a success whose collect sent exactly that capped
+	# amount confirms the session's own amount, so the test flow reaches the consumer with the real rent.
+	# Production is never touched.
+	def collect_amount(self, amount):
+		"""What the collect asks for. Raises InvalidRequest for a fraction or a non-positive amount."""
+		if self.environment != "Sandbox":
+			return amount
+		return min(whole_amount(amount), SANDBOX_COLLECT_MAX)
+
+	def sandbox_amount(
+		self, result: ProviderResult, integration_request: str | None, session_name: str | None
+	) -> ProviderResult:
+		if (
+			self.environment != "Sandbox"
+			or result.status != lc.SUCCEEDED
+			or not integration_request
+			or not session_name
+		):
 			return result
+		session_amount = frappe.db.get_value("Local Payment", session_name, "amount")
 		sent = frappe.db.get_value("Integration Request", integration_request, "data")
 		try:
-			amount = json.loads(sent or "{}").get("amount")
-		except (TypeError, ValueError):
-			amount = None
-		if amount is None:
+			sent_amount = json.loads(sent or "{}").get("amount")
+			expected = self.collect_amount(session_amount)
+		except (TypeError, ValueError, InvalidRequest):
 			return result
-		return dataclasses.replace(result, amount=amount)
+		# A collect for any other amount is not this session's payment: the mismatch stands.
+		if not lc.amounts_match(expected, sent_amount):
+			return result
+		return dataclasses.replace(result, amount=session_amount)
 
 	def verify_callback(
 		self, body: dict, header: str | None, attempt_id: str, transaction_id: str | None
@@ -112,7 +132,7 @@ class CamPaySettings(OperatorChoice, LocalPaymentGateway, Document):
 		exchanges = []
 		try:
 			initiation = self.campay_client(on_exchange=exchanges.append).collect(
-				attempt_id, session.amount, msisdn, self.description_for(session)
+				attempt_id, self.collect_amount(session.amount), msisdn, self.description_for(session)
 			)
 		except InvalidRequest as refused:
 			# Refused before any call, so there is nothing at CamPay to query.

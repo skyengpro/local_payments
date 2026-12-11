@@ -111,12 +111,13 @@ class TestCamPaySettings(IntegrationTestCase):
 			delattr(frappe.local, "request")
 		frappe.local.form_dict = frappe._dict()
 
-	def session(self, *attempts, **extra):
-		return make_session(*attempts, payment_gateway=GATEWAY, amount=100, **extra)
+	def session(self, *attempts, amount=100, **extra):
+		return make_session(*attempts, payment_gateway=GATEWAY, amount=amount, **extra)
 
-	def pending(self, **extra):
+	def pending(self, session_amount=100, **extra):
 		return self.session(
-			{"status": "Pending", "attempt_id": ATTEMPT_ID, "provider_transaction_id": REFERENCE, **extra}
+			{"status": "Pending", "attempt_id": ATTEMPT_ID, "provider_transaction_id": REFERENCE, **extra},
+			amount=session_amount,
 		)
 
 	def initiate(self, answer, session=None):
@@ -398,11 +399,44 @@ class TestCamPaySettings(IntegrationTestCase):
 			.name
 		)
 
-	def pending_with_collect_log(self, amount="100"):
-		session = self.pending()
+	def pending_with_collect_log(self, amount="100", session_amount=100):
+		session = self.pending(session_amount=session_amount)
 		row = session.attempts[0]
 		row.db_set("integration_request", self.collect_log(session, amount), update_modified=False)
 		return session
+
+	def test_in_sandbox_the_collect_asks_for_at_most_the_sandbox_maximum(self):
+		_started, request = self.initiate(recorded("collect_accepted"), self.session(amount=24000))
+		self.assertEqual(request.call_args.kwargs["json"]["amount"], "100")
+
+	def test_in_production_the_collect_asks_for_the_whole_amount(self):
+		self.settings = make_settings(environment="Production", webhook_key=None)
+		_started, request = self.initiate(recorded("collect_accepted"), self.session(amount=24000))
+		self.assertEqual(request.call_args.kwargs["json"]["amount"], "24000")
+
+	def test_in_sandbox_a_fraction_above_the_maximum_is_still_refused_locally(self):
+		session = frappe._dict(name=self.session().name, amount=24000.5, title="x")
+		started, request = self.initiate(recorded("collect_accepted"), session)
+		self.assertEqual((started.status, started.integration_request), (lc.ERROR, None))
+		request.assert_not_called()
+
+	def test_in_sandbox_a_capped_collect_pays_the_session_for_its_real_amount(self):
+		self.consumer_hook()
+		session = self.pending_with_collect_log(amount="100", session_amount=24000)
+		self.reconcile(recorded("status_successful_sandbox"))
+
+		session = reload(session)
+		row = session.attempts[0]
+		self.assertEqual((session.status, row.status, row.amount_mismatch), ("Paid", lc.SUCCEEDED, 0))
+		self.assertEqual(row.confirmed_amount, 24000)
+		self.assertEqual(len(consumer_calls), 1)
+
+	def test_in_sandbox_a_collect_for_the_whole_amount_above_the_maximum_does_not_pay(self):
+		session = self.pending_with_collect_log(amount="24000", session_amount=24000)
+		self.reconcile(recorded("status_successful_sandbox"))
+
+		session = reload(session)
+		self.assertEqual((session.status, session.attempts[0].amount_mismatch), ("Open", 1))
 
 	def test_in_sandbox_a_success_takes_the_amount_the_collect_sent_and_pays_the_session(self):
 		self.consumer_hook()
