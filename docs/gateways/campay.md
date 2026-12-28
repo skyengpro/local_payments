@@ -155,7 +155,10 @@ sequenceDiagram
   `SUCCESSFUL` status then confirms the session's own amount, but only when the
   collect request, read from its Integration Request, sent exactly that capped
   amount; otherwise the mismatch stands. A test session for a real rent can so
-  end `Paid` for its full amount. To be removed before any merge.
+  end `Paid` for its full amount. `maximum_amount` does not apply then, since
+  the collect is already capped. All of this only while `api_base_url` is the
+  sandbox default: a Sandbox document pointed at another address gets none of
+  it. To be removed before any merge.
 - **Number.** Sent as `237` followed by the 9-digit national number. The prefix
   must belong to the chosen operator. CamPay picks the operator from the number
   and answers `ER101` for an unsupported one.

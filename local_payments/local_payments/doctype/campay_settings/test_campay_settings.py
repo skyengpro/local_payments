@@ -207,6 +207,8 @@ class TestCamPaySettings(IntegrationTestCase):
 		self.settings.update({"minimum_amount": 50, "maximum_amount": 50}).save()
 
 	def test_a_payment_request_outside_the_limits_creates_nothing_and_calls_nobody(self):
+		# Production: the temporary sandbox override lifts the maximum.
+		self.settings = make_settings(environment="Production", webhook_key=None)
 		self.settings.update({"minimum_amount": 10, "maximum_amount": 100})
 		cases = {
 			"below the minimum": {"amount": 9},
@@ -408,6 +410,23 @@ class TestCamPaySettings(IntegrationTestCase):
 	def test_in_sandbox_the_collect_asks_for_at_most_the_sandbox_maximum(self):
 		_started, request = self.initiate(recorded("collect_accepted"), self.session(amount=24000))
 		self.assertEqual(request.call_args.kwargs["json"]["amount"], "100")
+
+	def test_in_sandbox_a_rent_above_the_maximum_amount_gets_a_payment_link(self):
+		self.settings.update({"maximum_amount": 100})
+		with patch(HTTP) as http:
+			self.settings.validate_minimum_transaction_amount("XAF", 160000)
+			self.assertIn(
+				"/local_payment_checkout?token=", self.settings.get_payment_url(**payment_args(amount=160000))
+			)
+		http.return_value.request.assert_not_called()
+
+	def test_a_sandbox_document_pointed_elsewhere_gets_no_override(self):
+		self.settings.update({"api_base_url": "https://proxy.example.com/campay", "maximum_amount": 100})
+		_started, request = self.initiate(recorded("collect_accepted"), self.session(amount=24000))
+		self.assertEqual(request.call_args.kwargs["json"]["amount"], "24000")
+		with self.assertRaises(frappe.ValidationError):
+			self.settings.validate_minimum_transaction_amount("XAF", 24000)
+		frappe.clear_messages()
 
 	def test_in_production_the_collect_asks_for_the_whole_amount(self):
 		self.settings = make_settings(environment="Production", webhook_key=None)

@@ -55,7 +55,12 @@ class CamPaySettings(OperatorChoice, LocalPaymentGateway, Document):
 					self.minimum_amount, CURRENCY
 				)
 			)
-		if cint(self.maximum_amount) and flt(amount) > cint(self.maximum_amount):
+		# TEMPORARY (sandbox override): the collect is capped below any maximum, so none applies.
+		if (
+			cint(self.maximum_amount)
+			and not self.sandbox_override()
+			and flt(amount) > cint(self.maximum_amount)
+		):
 			frappe.throw(
 				_("The maximum amount for this payment method is {0} {1}.").format(
 					self.maximum_amount, CURRENCY
@@ -85,9 +90,14 @@ class CamPaySettings(OperatorChoice, LocalPaymentGateway, Document):
 	# collect asks for at most SANDBOX_COLLECT_MAX, and a success whose collect sent exactly that capped
 	# amount confirms the session's own amount, so the test flow reaches the consumer with the real rent.
 	# Production is never touched.
+	def sandbox_override(self) -> bool:
+		"""Only against CamPay's own sandbox. A Sandbox document pointed at another address (a proxy, or
+		production by mistake) could move real money: a capped collect must never confirm a real rent."""
+		return self.environment == "Sandbox" and self.api_base_url == BASE_URLS["Sandbox"]
+
 	def collect_amount(self, amount):
 		"""What the collect asks for. Raises InvalidRequest for a fraction or a non-positive amount."""
-		if self.environment != "Sandbox":
+		if not self.sandbox_override():
 			return amount
 		return min(whole_amount(amount), SANDBOX_COLLECT_MAX)
 
@@ -95,7 +105,7 @@ class CamPaySettings(OperatorChoice, LocalPaymentGateway, Document):
 		self, result: ProviderResult, integration_request: str | None, session_name: str | None
 	) -> ProviderResult:
 		if (
-			self.environment != "Sandbox"
+			not self.sandbox_override()
 			or result.status != lc.SUCCEEDED
 			or not integration_request
 			or not session_name
